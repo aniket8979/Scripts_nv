@@ -1,5 +1,10 @@
 const readline = require('readline');
 
+// Node's default connect strategy times out on this network (UND_ERR_CONNECT_TIMEOUT)
+// while curl works; prefer IPv4 and give each address attempt more time.
+require('dns').setDefaultResultOrder('ipv4first');
+require('net').setDefaultAutoSelectFamilyAttemptTimeout(2000);
+
 // --- Helper Utilities ---
 const rl = readline.createInterface({
     input: process.stdin,
@@ -92,6 +97,13 @@ function splitHoursAcrossTasks(totalHoursStr, taskCount) {
     return allocations;
 }
 
+// Zoho IDs (e.g. 824168000023043062) exceed Number.MAX_SAFE_INTEGER; quote long
+// numeric literals before parsing so they stay exact strings instead of being rounded.
+async function safeJson(response) {
+    const text = await response.text();
+    return JSON.parse(text.replace(/([:\[,]\s*)(-?\d{16,})(?=\s*[,\]}])/g, '$1"$2"'));
+}
+
 // --- Zoho API Functions ---
 async function fetchActiveProjects(portalId, csrfToken, cookies) {
     const url = `https://projects.zoho.com/portal/novelvoxsoftwares/projectlistprovider.do?fetchfor=projectslist&fetchid=0&search_string=&index=0&range=100&status=active&permission_module=timesheet&permission_type=create&is_permission_filtered=true&is_all_associated=false&is_sprints_only_projects=false`;
@@ -113,7 +125,7 @@ async function fetchActiveProjects(portalId, csrfToken, cookies) {
         throw new Error(`Failed to fetch projects. HTTP Status: ${response.status}`);
     }
 
-    return await response.json();
+    return await safeJson(response);
 }
 
 // Same endpoint the Zoho web UI uses for the project "Tasks" tab (owner-filtered, "All Open" view)
@@ -155,7 +167,7 @@ async function fetchAssignedTasks(portalId, projectId, userId, csrfToken, cookie
         return fetchAssignedTasksV3(portalId, projectId, userId, csrfToken, cookies);
     }
 
-    const data = await response.json();
+    const data = await safeJson(response);
     const views = Array.isArray(data) ? data : [data];
     const seen = new Set();
     const tasks = [];
@@ -211,7 +223,7 @@ async function fetchAssignedTasksV3(portalId, projectId, userId, csrfToken, cook
         throw new Error(`Failed to fetch tasks. HTTP Status: ${response.status} - ${errorText}`);
     }
 
-    const tasks = await response.json();
+    const tasks = await safeJson(response);
     return tasks.filter(t => t.is_assigned === true && !t.is_closed);
 }
 
@@ -221,7 +233,7 @@ async function logTimesheet(portalId, projectId, taskId, userId, dateStr, hours,
     const payload = {
         "owner_zpuid": userId,
         "date": dateStr,
-        "frompage": "mytimesheetcalendar",
+        "frompage": "taskdetails",
         "module": {
             "id": taskId,
             "type": "task"
@@ -236,7 +248,7 @@ async function logTimesheet(portalId, projectId, taskId, userId, dateStr, hours,
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
-            'Accept': 'application/json',
+            'Accept': 'json',
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0',
             'Referer': 'https://projects.zoho.com/portal/novelvoxsoftwares',
             'Origin': 'https://projects.zoho.com',
@@ -247,12 +259,14 @@ async function logTimesheet(portalId, projectId, taskId, userId, dateStr, hours,
         body: JSON.stringify(payload)
     });
 
+    const text = await response.text();
     if (!response.ok) {
-        return { success: false, status: response.status };
+        return { success: false, status: response.status, body: text.slice(0, 500) };
     }
 
-    const data = await response.json();
-    return { success: true, id: data.id };
+    let data = {};
+    try { data = JSON.parse(text); } catch { /* non-JSON success body */ }
+    return { success: true, id: data.id ?? data.log?.id ?? data.time_logs?.[0]?.id };
 }
 
 // --- Main CLI Workflow Loop ---
@@ -284,7 +298,7 @@ async function main() {
         projects = await fetchActiveProjects(portalId, csrfToken, cookies);
         console.log(`✅ Loaded ${projects.length} active projects successfully.\n`);
     } catch (err) {
-        console.error(`❌ Error fetching projects: ${err.message}`);
+        console.error(`❌ Error fetching projects: ${err.message}${err.cause ? ` (${err.cause.code || err.cause.message})` : ""}`);
         rl.close();
         return;
     }
@@ -313,7 +327,7 @@ async function main() {
         try {
             fetchedTasks = await fetchAssignedTasks(portalId, selectedProject.id, userId, csrfToken, cookies);
         } catch (err) {
-            console.error(`❌ Error retrieving tasks: ${err.message}`);
+            console.error(`❌ Error retrieving tasks: ${err.message}${err.cause ? ` (${err.cause.code || err.cause.message})` : ""}`);
             continue;
         }
 
@@ -330,7 +344,7 @@ async function main() {
         // --- Render Numbered Tasks ---
         console.log(`\n✅ Found ${fetchedTasks.length} assigned task(s):`);
         fetchedTasks.forEach((t, idx) => {
-            console.log(`   [${idx + 1}] ${t.name}`);
+            console.log(`   [${idx + 1}] ${t.name}  (id: ${t.id})`);
         });
 
         // --- Filter Tasks by Range Input ---
@@ -396,23 +410,29 @@ async function main() {
                 const task = assignedTasks[i];
                 const hrs = allocatedHours[i];
 
-                const result = await logTimesheet(
-                    portalId,
-                    selectedProject.id,
-                    task.id,
-                    userId,
-                    dateStr,
-                    hrs,
-                    billStatus,
-                    csrfToken,
-                    cookies
-                );
+                let result;
+                try {
+                    result = await logTimesheet(
+                        portalId,
+                        selectedProject.id,
+                        task.id,
+                        userId,
+                        dateStr,
+                        hrs,
+                        billStatus,
+                        csrfToken,
+                        cookies
+                    );
+                } catch (err) {
+                    result = { success: false, status: 'network error', body: `${err.message}${err.cause ? ` (${err.cause.code || err.cause.message})` : ''}` };
+                }
 
                 if (result.success) {
                     console.log(`   ✅ Logged ${hrs} hrs -> "${task.name}" (Entry ID: ${result.id})`);
                     totalLogged++;
                 } else {
                     console.log(`   ❌ Failed logging -> "${task.name}" (Status: ${result.status})`);
+                    if (result.body) console.log(`      ↳ ${result.body}`);
                 }
 
                 await sleep(1200);
