@@ -21,8 +21,9 @@ function parseCookieData(cookieStr) {
         csrfToken = csrfMatch[0].startsWith('zpcp=') ? csrfMatch[0] : `zpcp=${csrfMatch[1]}`;
     }
 
-    const portalMatch = cookieStr.match(/zalb_zid=(\d+)/i);
-    const portalId = portalMatch ? portalMatch[1] : "55419992";
+    // zalb_zid in the cookie is NOT reliably the Projects portal id (it gave 868402107,
+    // which the /api/v3/portal/<id>/ endpoints reject with 6504 Domain Not Available).
+    const portalId = "55419992";
 
     const userMatch = cookieStr.match(/(?:zpuid|user_id|owner_zpuid)=(\d+)/i);
     const userId = userMatch ? userMatch[1] : null;
@@ -261,7 +262,12 @@ async function logTimesheet(portalId, projectId, taskId, userId, dateStr, hours,
 
     const text = await response.text();
     if (!response.ok) {
-        return { success: false, status: response.status, body: text.slice(0, 500) };
+        return {
+            success: false,
+            status: response.status,
+            body: text.slice(0, 500),
+            debug: `POST ${url}\n      payload=${JSON.stringify(payload)}`
+        };
     }
 
     let data = {};
@@ -286,6 +292,11 @@ async function main() {
     const customCsrf = await askQuestion(`\n🛡 X-ZCSRF-TOKEN detected: [${csrfToken || 'NONE'}]. Press ENTER to keep or paste exact value: `);
     if (customCsrf.trim()) {
         csrfToken = customCsrf.trim();
+    }
+
+    const customPortal = await askQuestion(`🏢 Portal ID: [${portalId}]. Press ENTER to keep or paste another: `);
+    if (customPortal.trim()) {
+        portalId = customPortal.trim();
     }
 
     if (!userId) {
@@ -433,6 +444,7 @@ async function main() {
                 } else {
                     console.log(`   ❌ Failed logging -> "${task.name}" (Status: ${result.status})`);
                     if (result.body) console.log(`      ↳ ${result.body}`);
+                    if (result.debug) console.log(`      ↳ ${result.debug}`);
                 }
 
                 await sleep(1200);
